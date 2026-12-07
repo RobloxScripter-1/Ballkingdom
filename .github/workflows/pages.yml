@@ -20,13 +20,31 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Syntax check
+      - name: Syntax check JSON, Python and JavaScript
         run: |
           python3 -m py_compile Script/build_index.py
-          node --check Script/game.js
+          # game.js is an ES module, so check a copy with a .mjs extension
+          cp Script/game.js /tmp/game.mjs
+          node --check /tmp/game.mjs
           for f in Kingdoms/*.json Troops/*.json; do
             python3 -m json.tool "$f" > /dev/null
           done
+
+      - name: Check Rust crate
+        run: cargo check --manifest-path rust/Cargo.toml
+
+      - name: Install wasm-pack
+        run: curl -sSf https://rustwasm.github.io/wasm-pack/installer/init.sh | sh
+
+      - name: Build Rust simulation to WebAssembly
+        run: |
+          rustup target add wasm32-unknown-unknown
+          wasm-pack build rust --target web --release --out-dir ../pkg
+
+      - name: Assemble site
+        run: |
+          mkdir site
+          cp -r index.html Kingdoms Troops Script pkg site/
 
       - uses: actions/configure-pages@v5
         with:
@@ -34,7 +52,7 @@ jobs:
 
       - uses: actions/upload-pages-artifact@v3
         with:
-          path: .
+          path: site
 
   deploy:
     needs: build
