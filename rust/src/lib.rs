@@ -8,7 +8,7 @@ use wasm_bindgen::prelude::*;
 
 const MAP_SIZE: f64 = 120.0;
 const SIGHT: f64 = 14.0;
-const MAX_UNITS: usize = 600;
+const MAX_UNITS: usize = 2600;
 
 const START_POPULATION: f64 = 1000.0;
 const START_PER_CAPITA: f64 = 1.1;
