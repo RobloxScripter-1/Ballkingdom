@@ -1,7 +1,7 @@
 import init, { Game } from '../pkg/ballkingdom_core.js';
 
-// Rendering and input only. The simulation (population, gold, tiers, alliances,
-// spawning, combat) runs in Rust, compiled to WebAssembly.
+// Rendering, input, and the admin console. The simulation (population, gold,
+// tiers, alliances, spawning, combat) runs in Rust, compiled to WebAssembly.
 const MAP_SIZE = 120;      // square (cube-shaped) map, in tiles
 const TILE = 16;           // world pixels per tile
 const MIN_ZOOM = 0.02;     // zoom out far enough to see the whole map on small screens
@@ -14,11 +14,20 @@ const hud = document.getElementById('hud');
 const cam = { x: (MAP_SIZE * TILE) / 2, y: (MAP_SIZE * TILE) / 2, zoom: 1 };
 let sim = null;
 let state = null;
+let kingdomDefs = [];
+let troopDefs = [];
 let last = 0;
 let drag = null;
 let fitted = false;
 
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+
+// Numbers past about 1e6 are shown in scientific notation so they stay readable.
+function fmt(n) {
+  if (!Number.isFinite(n)) return String(n);
+  if (Math.abs(n) >= 1e6) return n.toExponential(2).replace('+', '');
+  return Math.floor(n).toLocaleString();
+}
 
 function toScreen(x, y) {
   return [
@@ -42,13 +51,19 @@ async function loadFolder(folder) {
   return Promise.all(files.map(f => fetchJson(`${folder}/${f}`)));
 }
 
+// Builds a fresh simulation from the current kingdom and troop definitions.
+function newGame() {
+  const seed = Math.floor(Math.random() * 2 ** 32);
+  const next = new Game(JSON.stringify(kingdomDefs), JSON.stringify(troopDefs), seed);
+  sim = next;
+  state = JSON.parse(sim.snapshot());
+}
+
 async function boot() {
   try {
     await init();
-    const [troops, kingdoms] = await Promise.all([loadFolder('Troops'), loadFolder('Kingdoms')]);
-    const seed = Math.floor(Math.random() * 2 ** 32);
-    sim = new Game(JSON.stringify(kingdoms), JSON.stringify(troops), seed);
-    state = JSON.parse(sim.snapshot());
+    [troopDefs, kingdomDefs] = await Promise.all([loadFolder('Troops'), loadFolder('Kingdoms')]);
+    newGame();
     resize();
     requestAnimationFrame(loop);
   } catch (err) {
@@ -126,9 +141,9 @@ function updateHud() {
   const rows = state.kingdoms.map(k => `<div class="row ${k.alive ? '' : 'dead'}">
       <span class="dot" style="background:${k.color}"></span>
       <strong>${k.name}</strong>
-      <span>HP ${Math.ceil(k.hp)}</span>
-      <span>Gold ${Math.floor(k.gold)}</span>
-      <span>Pop ${Math.floor(k.population)}</span>
+      <span>HP ${fmt(Math.ceil(k.hp))}</span>
+      <span>Gold ${fmt(k.gold)}</span>
+      <span>Pop ${fmt(k.population)}</span>
       <span>Per cap ${k.perCapita.toFixed(2)}</span>
       <span>${k.tier}</span>
       <span>Allies ${k.allies.join(', ') || '-'}</span>
@@ -160,7 +175,69 @@ function loop(ts) {
   requestAnimationFrame(loop);
 }
 
-// Pan (drag) and zoom (wheel)
+// ---- Admin console -------------------------------------------------------
+// Open the browser console (F12) and run:  REQUEST("ADMIN")
+// Then use ADMIN.list(), ADMIN.spawn(...), ADMIN.set(...), ADMIN.kingdom(...), ADMIN.troop(...).
+// Note: JavaScript numbers are 64-bit floats. They stay exact up to 2^53
+// (about 9 quadrillion), and beyond that they lose precision. Above about 1.8e308 they become Infinity.
+
+const indexOfDef = (list, id, what) => {
+  const i = list.findIndex(d => d.id === id);
+  if (i < 0) throw new Error(`no ${what} with id "${id}"`);
+  return i;
+};
+
+const refresh = () => { state = JSON.parse(sim.snapshot()); };
+
+function editDef(list, index, patch) {
+  const backup = list[index];
+  list[index] = { ...backup, ...patch, id: backup.id };
+  try {
+    newGame();          // rebuild with the edited definitions
+  } catch (err) {
+    list[index] = backup;
+    throw err;
+  }
+  return `updated ${backup.id}; game restarted with the new definitions`;
+}
+
+const ADMIN = {
+  list() {
+    console.table(kingdomDefs.map(k => ({ id: k.id, name: k.name, startGold: k.startGold, spawnInterval: k.spawnInterval })));
+    console.table(troopDefs.map(t => ({ id: t.id, cost: t.cost, hp: t.hp, damage: t.damage, range: t.range })));
+  },
+  spawn(kingdomId, troopId, count = 1) {
+    sim.admin_spawn(indexOfDef(kingdomDefs, kingdomId, 'kingdom'), indexOfDef(troopDefs, troopId, 'troop'), count);
+    refresh();
+    return `spawned ${count} ${troopId} for ${kingdomId}`;
+  },
+  // field: "gold", "population", "hp", or "perCapita"
+  set(kingdomId, field, value) {
+    sim.admin_set(indexOfDef(kingdomDefs, kingdomId, 'kingdom'), field, Number(value));
+    refresh();
+    return `${kingdomId}.${field} = ${value}`;
+  },
+  // Changes take effect after the game restarts (which this does automatically).
+  kingdom(id, patch) {
+    return editDef(kingdomDefs, indexOfDef(kingdomDefs, id, 'kingdom'), patch);
+  },
+  troop(id, patch) {
+    return editDef(troopDefs, indexOfDef(troopDefs, id, 'troop'), patch);
+  },
+  restart() {
+    newGame();
+    return 'game restarted';
+  },
+};
+
+window.REQUEST = function (name) {
+  if (name !== 'ADMIN') throw new Error(`unknown request "${name}"`);
+  window.ADMIN = ADMIN;
+  console.log('Admin enabled. Try: ADMIN.list(), ADMIN.spawn("ember", "knight", 10), ADMIN.set("ember", "gold", 1e12)');
+  return ADMIN;
+};
+
+// ---- Pan and zoom --------------------------------------------------------
 canvas.addEventListener('pointerdown', e => {
   drag = { x: e.clientX, y: e.clientY, cx: cam.x, cy: cam.y };
   canvas.setPointerCapture(e.pointerId);
