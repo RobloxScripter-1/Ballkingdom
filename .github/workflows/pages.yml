@@ -23,9 +23,11 @@ jobs:
       - name: Syntax check JSON, Python and JavaScript
         run: |
           python3 -m py_compile Script/build_index.py
-          # game.js is an ES module, so check a copy with a .mjs extension
+          # game.js and admin.js are ES modules, so check copies with a .mjs extension
           cp Script/game.js /tmp/game.mjs
+          cp Script/admin.js /tmp/admin.mjs
           node --check /tmp/game.mjs
+          node --check /tmp/admin.mjs
           for f in Kingdoms/*.json Troops/*.json; do
             python3 -m json.tool "$f" > /dev/null
           done
@@ -44,7 +46,7 @@ jobs:
       - name: Assemble site
         run: |
           mkdir site
-          cp -r index.html Kingdoms Troops Script pkg site/
+          cp -r index.html Kingdoms Troops Script pkg adminspecial site/
 
       - uses: actions/configure-pages@v5
         with:
