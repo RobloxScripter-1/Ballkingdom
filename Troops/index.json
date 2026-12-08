@@ -1,6 +1,7 @@
 [
   "archer.json",
   "catapult.json",
+  "champion.json",
   "knight.json",
   "soldier.json"
 ]
