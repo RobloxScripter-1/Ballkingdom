@@ -76,6 +76,12 @@ async function boot() {
     newGame();
     resize();
     requestAnimationFrame(loop);
+
+    // Opened through /adminspecial (which redirects here with ?admin=1): show the admin panel.
+    if (new URLSearchParams(location.search).has('admin')) {
+      window.REQUEST('ADMIN');
+      window.ADMIN.ui('true');
+    }
   } catch (err) {
     hud.textContent = 'Load error: ' + (err?.message ?? err);
     console.error(err);
