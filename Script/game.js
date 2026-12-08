@@ -1,7 +1,9 @@
 import init, { Game } from '../pkg/ballkingdom_core.js';
+import { createAdmin } from './admin.js';
 
-// Rendering, input, and the admin console. The simulation (population, gold,
-// tiers, alliances, spawning, combat) runs in Rust, compiled to WebAssembly.
+// Rendering and input. The simulation (population, gold, tiers, alliances,
+// spawning, combat) runs in Rust, compiled to WebAssembly. The admin console
+// lives in admin.js.
 const MAP_SIZE = 120;      // square (cube-shaped) map, in tiles
 const TILE = 16;           // world pixels per tile
 const MIN_ZOOM = 0.02;     // zoom out far enough to see the whole map on small screens
@@ -54,10 +56,18 @@ async function loadFolder(folder) {
 // Builds a fresh simulation from the current kingdom and troop definitions.
 function newGame() {
   const seed = Math.floor(Math.random() * 2 ** 32);
-  const next = new Game(JSON.stringify(kingdomDefs), JSON.stringify(troopDefs), seed);
-  sim = next;
+  sim = new Game(JSON.stringify(kingdomDefs), JSON.stringify(troopDefs), seed);
   state = JSON.parse(sim.snapshot());
 }
+
+// Connects the admin console to the game.
+createAdmin({
+  sim: () => sim,
+  kingdoms: () => kingdomDefs,
+  troops: () => troopDefs,
+  restart: () => newGame(),
+  refresh: () => { state = JSON.parse(sim.snapshot()); },
+});
 
 async function boot() {
   try {
@@ -175,69 +185,7 @@ function loop(ts) {
   requestAnimationFrame(loop);
 }
 
-// ---- Admin console -------------------------------------------------------
-// Open the browser console (F12) and run:  REQUEST("ADMIN")
-// Then use ADMIN.list(), ADMIN.spawn(...), ADMIN.set(...), ADMIN.kingdom(...), ADMIN.troop(...).
-// Note: JavaScript numbers are 64-bit floats. They stay exact up to 2^53
-// (about 9 quadrillion), and beyond that they lose precision. Above about 1.8e308 they become Infinity.
-
-const indexOfDef = (list, id, what) => {
-  const i = list.findIndex(d => d.id === id);
-  if (i < 0) throw new Error(`no ${what} with id "${id}"`);
-  return i;
-};
-
-const refresh = () => { state = JSON.parse(sim.snapshot()); };
-
-function editDef(list, index, patch) {
-  const backup = list[index];
-  list[index] = { ...backup, ...patch, id: backup.id };
-  try {
-    newGame();          // rebuild with the edited definitions
-  } catch (err) {
-    list[index] = backup;
-    throw err;
-  }
-  return `updated ${backup.id}; game restarted with the new definitions`;
-}
-
-const ADMIN = {
-  list() {
-    console.table(kingdomDefs.map(k => ({ id: k.id, name: k.name, startGold: k.startGold, spawnInterval: k.spawnInterval })));
-    console.table(troopDefs.map(t => ({ id: t.id, cost: t.cost, hp: t.hp, damage: t.damage, range: t.range })));
-  },
-  spawn(kingdomId, troopId, count = 1) {
-    sim.admin_spawn(indexOfDef(kingdomDefs, kingdomId, 'kingdom'), indexOfDef(troopDefs, troopId, 'troop'), count);
-    refresh();
-    return `spawned ${count} ${troopId} for ${kingdomId}`;
-  },
-  // field: "gold", "population", "hp", or "perCapita"
-  set(kingdomId, field, value) {
-    sim.admin_set(indexOfDef(kingdomDefs, kingdomId, 'kingdom'), field, Number(value));
-    refresh();
-    return `${kingdomId}.${field} = ${value}`;
-  },
-  // Changes take effect after the game restarts (which this does automatically).
-  kingdom(id, patch) {
-    return editDef(kingdomDefs, indexOfDef(kingdomDefs, id, 'kingdom'), patch);
-  },
-  troop(id, patch) {
-    return editDef(troopDefs, indexOfDef(troopDefs, id, 'troop'), patch);
-  },
-  restart() {
-    newGame();
-    return 'game restarted';
-  },
-};
-
-window.REQUEST = function (name) {
-  if (name !== 'ADMIN') throw new Error(`unknown request "${name}"`);
-  window.ADMIN = ADMIN;
-  console.log('Admin enabled. Try: ADMIN.list(), ADMIN.spawn("ember", "knight", 10), ADMIN.set("ember", "gold", 1e12)');
-  return ADMIN;
-};
-
-// ---- Pan and zoom --------------------------------------------------------
+// Pan (drag) and zoom (wheel)
 canvas.addEventListener('pointerdown', e => {
   drag = { x: e.clientX, y: e.clientY, cx: cam.x, cy: cam.y };
   canvas.setPointerCapture(e.pointerId);
