@@ -1,6 +1,6 @@
 //! Ballkingdom simulation core, compiled to WebAssembly.
 //! Rendering and input stay in JavaScript. This crate owns population, gold,
-//! education/healthcare tiers, alliances, troop spawning, and combat.
+//! education/healthcare tiers, alliances, troop spawning, combat, and slashes.
 
 use serde::Deserialize;
 use serde_json::json;
@@ -17,6 +17,8 @@ const POP_GROWTH_MAX: f64 = 15.0;
 const POOR_POP_GROWTH_MIN: f64 = 6.0;
 const POOR_POP_GROWTH_MAX: f64 = 7.0;
 
+const SLASH_LIFE: f64 = 0.5; // seconds a slash stays on screen
+
 #[derive(Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 struct TroopDef {
@@ -30,6 +32,28 @@ struct TroopDef {
     radius: f64,
     #[serde(default)]
     splash: f64,
+    /// Chance (0 to 1) that an incoming hit is blocked.
+    #[serde(default)]
+    parry: f64,
+    /// Sword damage as a fraction of the target's max HP. 0 means no sword.
+    #[serde(default)]
+    sword_fraction: f64,
+    /// Every N swings, launch a slash. 0 means never.
+    #[serde(default)]
+    slash_after: u32,
+    /// Most troops one slash can kill.
+    #[serde(default)]
+    slash_kills: usize,
+    #[serde(default)]
+    slash_length: f64,
+    #[serde(default)]
+    slash_width: f64,
+    /// Fraction of a kingdom's max HP that a slash deals to its capital.
+    #[serde(default)]
+    slash_capital_fraction: f64,
+    /// Rare spawn: on average 1 in N spawns is this troop. 0 means never.
+    #[serde(default)]
+    spawn_odds: f64,
 }
 
 #[derive(Deserialize, Clone, Copy)]
@@ -105,6 +129,17 @@ struct Unit {
     hp: f64,
     max_hp: f64,
     cd: f64,
+    swings: u32,
+}
+
+struct Slash {
+    kid: usize,
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+    width: f64,
+    life: f64,
 }
 
 // SplitMix64: a small deterministic RNG, seeded from JavaScript.
@@ -134,6 +169,7 @@ pub struct Game {
     kingdoms: Vec<Kingdom>,
     troops: Vec<TroopDef>,
     units: Vec<Unit>,
+    slashes: Vec<Slash>,
     over: bool,
     winner: Option<usize>,
     rng: Rng,
@@ -183,6 +219,7 @@ impl Game {
             kingdoms,
             troops,
             units: Vec::new(),
+            slashes: Vec::new(),
             over: false,
             winner: None,
             rng,
@@ -221,6 +258,10 @@ impl Game {
             self.step_unit(ui, dt);
         }
         self.units.retain(|u| u.hp > 0.0);
+        self.slashes.retain_mut(|s| {
+            s.life -= dt;
+            s.life > 0.0
+        });
 
         for k in &mut self.kingdoms {
             if k.alive && k.hp <= 0.0 {
@@ -307,11 +348,29 @@ impl Game {
             })
             .collect();
 
+        let slashes: Vec<_> = self
+            .slashes
+            .iter()
+            .map(|s| {
+                json!({
+                    "kingdom": s.kid,
+                    "x1": s.x1,
+                    "y1": s.y1,
+                    "x2": s.x2,
+                    "y2": s.y2,
+                    "width": s.width,
+                    "life": s.life,
+                    "maxLife": SLASH_LIFE,
+                })
+            })
+            .collect();
+
         json!({
             "over": self.over,
             "winner": self.winner,
             "kingdoms": kingdoms,
             "units": units,
+            "slashes": slashes,
         })
         .to_string()
     }
@@ -376,7 +435,22 @@ impl Game {
     }
 
     fn spawn(&mut self, ki: usize) {
-        let idx = self.pick_troop(ki);
+        // Rare troops get a chance on every spawn, before the kingdom's roster.
+        let rare: Vec<usize> = (0..self.troops.len())
+            .filter(|&i| self.troops[i].spawn_odds > 0.0)
+            .collect();
+        let mut rare_pick = None;
+        for i in rare {
+            if self.rng.unit() < 1.0 / self.troops[i].spawn_odds {
+                rare_pick = Some(i);
+                break;
+            }
+        }
+        let idx = match rare_pick {
+            Some(i) => i,
+            None => self.pick_troop(ki),
+        };
+
         let cost = self.troops[idx].cost;
         if self.kingdoms[ki].gold < cost {
             return;
@@ -400,7 +474,17 @@ impl Game {
             hp,
             max_hp: hp,
             cd: 0.0,
+            swings: 0,
         });
+    }
+
+    /// Applies damage to a unit, unless its troop type parries the hit.
+    fn damage_unit(&mut self, ti: usize, amount: f64) {
+        let parry = self.troops[self.units[ti].troop].parry;
+        if parry > 0.0 && self.rng.unit() < parry {
+            return;
+        }
+        self.units[ti].hp -= amount;
     }
 
     fn nearest_enemy_capital(&self, kid: usize, x: f64, y: f64) -> Option<usize> {
@@ -421,18 +505,76 @@ impl Game {
 
     fn splash_damage(&mut self, kid: usize, ti: usize, radius: f64, amount: f64) {
         let (ax, ay) = (self.units[ti].x, self.units[ti].y);
-        for oi in 0..self.units.len() {
-            if oi == ti {
+        let hits: Vec<usize> = (0..self.units.len())
+            .filter(|&oi| {
+                let o = &self.units[oi];
+                oi != ti && o.kid != kid && !self.allied(kid, o.kid) && (o.x - ax).hypot(o.y - ay) <= radius
+            })
+            .collect();
+        for oi in hits {
+            self.damage_unit(oi, amount);
+        }
+    }
+
+    /// Launches a slash from (ux, uy) toward (tx, ty). It kills up to `slash_kills`
+    /// enemy troops in its beam, and deals a fraction of max HP to any enemy capital it touches.
+    fn fire_slash(&mut self, troop: usize, kid: usize, ux: f64, uy: f64, tx: f64, ty: f64) {
+        let (len, width, kills, cap_frac) = {
+            let t = &self.troops[troop];
+            (t.slash_length, t.slash_width, t.slash_kills, t.slash_capital_fraction)
+        };
+        let (dx0, dy0) = (tx - ux, ty - uy);
+        let norm = dx0.hypot(dy0);
+        if norm <= 0.0 {
+            return;
+        }
+        let (dx, dy) = (dx0 / norm, dy0 / norm);
+        let half = width / 2.0;
+        // Position along the beam, and distance from its center line.
+        let project = |px: f64, py: f64| {
+            let (rx, ry) = (px - ux, py - uy);
+            (rx * dx + ry * dy, (-rx * dy + ry * dx).abs())
+        };
+
+        // Kill the nearest enemy troops inside the beam, up to the limit.
+        let mut hits: Vec<(f64, usize)> = Vec::new();
+        for (oi, o) in self.units.iter().enumerate() {
+            if o.kid == kid || o.hp <= 0.0 || self.allied(kid, o.kid) {
                 continue;
             }
-            let o = &self.units[oi];
-            if o.kid == kid || self.allied(kid, o.kid) {
-                continue;
-            }
-            if (o.x - ax).hypot(o.y - ay) <= radius {
-                self.units[oi].hp -= amount;
+            let (along, across) = project(o.x, o.y);
+            if along >= 0.0 && along <= len && across <= half {
+                hits.push((along, oi));
             }
         }
+        hits.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        for &(_, oi) in hits.iter().take(kills) {
+            self.units[oi].hp = 0.0;
+        }
+
+        // Deal capital damage to enemy kingdoms the beam reaches.
+        for c in 0..self.kingdoms.len() {
+            if !self.kingdoms[c].alive || c == kid || self.allied(kid, c) {
+                continue;
+            }
+            let cap = self.kingdoms[c].def.capital;
+            let r = self.kingdoms[c].def.capital_radius;
+            let (along, across) = project(cap.x, cap.y);
+            if along >= -r && along <= len + r && across <= half + r {
+                let max = self.kingdoms[c].def.capital_hp;
+                self.kingdoms[c].hp -= cap_frac * max;
+            }
+        }
+
+        self.slashes.push(Slash {
+            kid,
+            x1: ux,
+            y1: uy,
+            x2: ux + dx * len,
+            y2: uy + dy * len,
+            width,
+            life: SLASH_LIFE,
+        });
     }
 
     fn step_unit(&mut self, ui: usize, dt: f64) {
@@ -441,9 +583,9 @@ impl Game {
             u.cd -= dt;
             (u.kid, u.troop, u.x, u.y)
         };
-        let (range, speed, cooldown, damage, splash) = {
+        let (range, speed, cooldown, damage, splash, sword, slash_after) = {
             let t = &self.troops[troop];
-            (t.range, t.speed, t.cooldown, t.damage, t.splash)
+            (t.range, t.speed, t.cooldown, t.damage, t.splash, t.sword_fraction, t.slash_after)
         };
 
         // Prefer the nearest enemy unit in sight; otherwise march on the nearest enemy capital.
@@ -482,15 +624,35 @@ impl Game {
             u.y += (ty - uy) / d * step;
         } else if self.units[ui].cd <= 0.0 {
             self.units[ui].cd = cooldown;
+
+            // Every `slash_after` swings, the troop launches a slash.
+            let mut slash_now = false;
+            if slash_after > 0 {
+                let u = &mut self.units[ui];
+                u.swings += 1;
+                if u.swings >= slash_after {
+                    u.swings = 0;
+                    slash_now = true;
+                }
+            }
+
             match (cap, target) {
-                (Some(c), _) => self.kingdoms[c].hp -= damage,
+                (Some(c), _) => {
+                    let amount = if sword > 0.0 { sword * self.units[ui].max_hp } else { damage };
+                    self.kingdoms[c].hp -= amount;
+                }
                 (None, Some(ti)) => {
-                    self.units[ti].hp -= damage;
+                    let amount = if sword > 0.0 { sword * self.units[ti].max_hp } else { damage };
+                    self.damage_unit(ti, amount);
                     if splash > 0.0 {
                         self.splash_damage(kid, ti, splash, damage * 0.5);
                     }
                 }
                 (None, None) => {}
+            }
+
+            if slash_now {
+                self.fire_slash(troop, kid, ux, uy, tx, ty);
             }
         }
     }
