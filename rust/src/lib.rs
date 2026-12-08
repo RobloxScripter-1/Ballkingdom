@@ -32,10 +32,10 @@ struct TroopDef {
     radius: f64,
     #[serde(default)]
     splash: f64,
-    /// Chance (0 to 1) that an incoming hit is blocked.
+    /// Chance (0 to 1) that an incoming hit is blocked, including slashes.
     #[serde(default)]
     parry: f64,
-    /// Sword damage as a fraction of the target's max HP. 0 means no sword.
+    /// Sword damage as a fraction of the target's max HP (troop or capital). 0 means no sword.
     #[serde(default)]
     sword_fraction: f64,
     /// Every N swings, launch a slash. 0 means never.
@@ -517,7 +517,8 @@ impl Game {
     }
 
     /// Launches a slash from (ux, uy) toward (tx, ty). It kills up to `slash_kills`
-    /// enemy troops in its beam, and deals a fraction of max HP to any enemy capital it touches.
+    /// enemy troops in its beam (parries block a kill), and deals a fraction of max HP
+    /// to any enemy capital it touches.
     fn fire_slash(&mut self, troop: usize, kid: usize, ux: f64, uy: f64, tx: f64, ty: f64) {
         let (len, width, kills, cap_frac) = {
             let t = &self.troops[troop];
@@ -536,7 +537,7 @@ impl Game {
             (rx * dx + ry * dy, (-rx * dy + ry * dx).abs())
         };
 
-        // Kill the nearest enemy troops inside the beam, up to the limit.
+        // Nearest enemy troops inside the beam, in order.
         let mut hits: Vec<(f64, usize)> = Vec::new();
         for (oi, o) in self.units.iter().enumerate() {
             if o.kid == kid || o.hp <= 0.0 || self.allied(kid, o.kid) {
@@ -548,8 +549,19 @@ impl Game {
             }
         }
         hits.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-        for &(_, oi) in hits.iter().take(kills) {
+
+        // Kill them until the limit is reached. A parry saves that troop and doesn't count.
+        let mut killed = 0;
+        for &(_, oi) in &hits {
+            if killed >= kills {
+                break;
+            }
+            let parry = self.troops[self.units[oi].troop].parry;
+            if parry > 0.0 && self.rng.unit() < parry {
+                continue;
+            }
             self.units[oi].hp = 0.0;
+            killed += 1;
         }
 
         // Deal capital damage to enemy kingdoms the beam reaches.
@@ -638,10 +650,12 @@ impl Game {
 
             match (cap, target) {
                 (Some(c), _) => {
-                    let amount = if sword > 0.0 { sword * self.units[ui].max_hp } else { damage };
+                    // Sword: 80% of the enemy capital's max HP.
+                    let amount = if sword > 0.0 { sword * self.kingdoms[c].def.capital_hp } else { damage };
                     self.kingdoms[c].hp -= amount;
                 }
                 (None, Some(ti)) => {
+                    // Sword: 80% of the enemy troop's max HP.
                     let amount = if sword > 0.0 { sword * self.units[ti].max_hp } else { damage };
                     self.damage_unit(ti, amount);
                     if splash > 0.0 {
