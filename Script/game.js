@@ -4,6 +4,8 @@ import init, { Game } from '../pkg/ballkingdom_core.js';
 // spawning, combat) runs in Rust, compiled to WebAssembly.
 const MAP_SIZE = 120;      // square (cube-shaped) map, in tiles
 const TILE = 16;           // world pixels per tile
+const MIN_ZOOM = 0.02;     // zoom out far enough to see the whole map on small screens
+const MAX_ZOOM = 4;
 
 const canvas = document.getElementById('game');
 const ctx = canvas.getContext('2d');
@@ -14,6 +16,7 @@ let sim = null;
 let state = null;
 let last = 0;
 let drag = null;
+let fitted = false;
 
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
@@ -140,6 +143,11 @@ function updateHud() {
 function resize() {
   canvas.width = innerWidth;
   canvas.height = innerHeight;
+  if (!fitted) {
+    // Start zoomed out so the whole map fits on screen, whatever the device size.
+    cam.zoom = (Math.min(canvas.width, canvas.height) / (MAP_SIZE * TILE)) * 0.9;
+    fitted = true;
+  }
 }
 
 function loop(ts) {
@@ -152,7 +160,7 @@ function loop(ts) {
   requestAnimationFrame(loop);
 }
 
-// Pan (drag) and zoom (wheel / pinch via pointer)
+// Pan (drag) and zoom (wheel)
 canvas.addEventListener('pointerdown', e => {
   drag = { x: e.clientX, y: e.clientY, cx: cam.x, cy: cam.y };
   canvas.setPointerCapture(e.pointerId);
@@ -165,7 +173,7 @@ canvas.addEventListener('pointermove', e => {
 canvas.addEventListener('pointerup', () => (drag = null));
 canvas.addEventListener('wheel', e => {
   e.preventDefault();
-  cam.zoom = clamp(cam.zoom * (e.deltaY < 0 ? 1.1 : 0.9), 0.3, 4);
+  cam.zoom = clamp(cam.zoom * (e.deltaY < 0 ? 1.1 : 0.9), MIN_ZOOM, MAX_ZOOM);
 }, { passive: false });
 window.addEventListener('resize', resize);
 
