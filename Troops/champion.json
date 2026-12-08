@@ -1,0 +1,19 @@
+{
+  "id": "champion",
+  "name": "Champion Ball",
+  "cost": 60,
+  "hp": 90,
+  "damage": 0,
+  "range": 1.2,
+  "speed": 2.0,
+  "cooldown": 1.0,
+  "radius": 0.7,
+  "parry": 0.95,
+  "swordFraction": 0.8,
+  "slashAfter": 3,
+  "slashKills": 25,
+  "slashLength": 12,
+  "slashWidth": 4,
+  "slashCapitalFraction": 0.8,
+  "spawnOdds": 200
+}
