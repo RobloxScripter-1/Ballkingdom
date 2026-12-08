@@ -68,7 +68,7 @@ enum Tier {
 impl Tier {
     fn per_capita_growth(self) -> f64 {
         match self {
-            Tier::Best => 1.01,   // +1% per second
+            Tier::Best => 1.01,    // +1% per second
             Tier::Middle => 1.008, // +0.8% per second
             Tier::Worst => 1.0009, // +0.09% per second
         }
@@ -237,6 +237,35 @@ impl Game {
         }
     }
 
+    /// Admin: spawn `count` troops of troop index `troop` at kingdom index `kingdom`.
+    /// Ignores gold and the unit cap.
+    pub fn admin_spawn(&mut self, kingdom: usize, troop: usize, count: u32) -> Result<(), JsValue> {
+        if kingdom >= self.kingdoms.len() || troop >= self.troops.len() {
+            return Err(JsValue::from_str("unknown kingdom or troop index"));
+        }
+        for _ in 0..count {
+            self.place_unit(kingdom, troop);
+        }
+        Ok(())
+    }
+
+    /// Admin: set one live value on a kingdom.
+    /// Fields: "gold", "population", "hp", "perCapita".
+    pub fn admin_set(&mut self, kingdom: usize, field: &str, value: f64) -> Result<(), JsValue> {
+        let k = self
+            .kingdoms
+            .get_mut(kingdom)
+            .ok_or_else(|| JsValue::from_str("unknown kingdom index"))?;
+        match field {
+            "gold" => k.gold = value,
+            "population" => k.population = value,
+            "hp" => k.hp = value,
+            "perCapita" => k.per_capita = value,
+            _ => return Err(JsValue::from_str(&format!("unknown field {field}"))),
+        }
+        Ok(())
+    }
+
     /// Current state as JSON, for the renderer and HUD.
     pub fn snapshot(&self) -> String {
         let kingdoms: Vec<_> = self
@@ -353,7 +382,10 @@ impl Game {
             return;
         }
         self.kingdoms[ki].gold -= cost;
+        self.place_unit(ki, idx);
+    }
 
+    fn place_unit(&mut self, ki: usize, idx: usize) {
         let hp = self.troops[idx].hp;
         let angle = self.rng.unit() * std::f64::consts::TAU;
         let (cx, cy, ring) = {
