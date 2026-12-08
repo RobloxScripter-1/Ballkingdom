@@ -138,6 +138,32 @@ function draw() {
     ctx.stroke();
     if (u.hp < u.maxHp && r > 3) drawBar(sx - r, sy - r - 5, r * 2, 3, u.hp / u.maxHp, '#38b000');
   }
+
+  // Slashes: a kingdom-colored beam with a white core, fading out
+  for (const s of state.slashes) {
+    const [ax, ay] = toScreen(s.x1, s.y1);
+    const [bx, by] = toScreen(s.x2, s.y2);
+    const fade = clamp(s.life / s.maxLife, 0, 1);
+    const width = Math.max(6, s.width * TILE * cam.zoom);
+    ctx.lineCap = 'butt';
+
+    ctx.globalAlpha = fade * 0.55;
+    ctx.strokeStyle = state.kingdoms[s.kingdom].color;
+    ctx.lineWidth = width;
+    ctx.beginPath();
+    ctx.moveTo(ax, ay);
+    ctx.lineTo(bx, by);
+    ctx.stroke();
+
+    ctx.globalAlpha = fade;
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = Math.max(2, width * 0.15);
+    ctx.beginPath();
+    ctx.moveTo(ax, ay);
+    ctx.lineTo(bx, by);
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+  }
 }
 
 function drawBar(x, y, w, h, ratio, color) {
