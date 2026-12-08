@@ -11,17 +11,17 @@
     canvas { display: block; cursor: grab; touch-action: none; }
     canvas:active { cursor: grabbing; }
     #hud {
-      position: fixed; top: 12px; left: 12px; min-width: 240px;
+      position: fixed; top: 10px; left: 10px; min-width: 192px; max-width: 60vw;
       background: rgba(11, 15, 30, 0.82); border: 2px solid #f2c14e;
-      border-radius: 12px; padding: 12px 14px; color: #f5f1e6;
-      font: 800 14px/1.3 "Nunito", system-ui, sans-serif;
+      border-radius: 10px; padding: 10px 11px; color: #f5f1e6;
+      font: 800 11.2px/1.3 "Nunito", system-ui, sans-serif;
     }
-    .row { display: flex; align-items: center; gap: 10px; padding: 4px 0; flex-wrap: wrap; }
-    .row strong { font: 22px "Lilita One", cursive; min-width: 80px; }
+    .row { display: flex; align-items: center; gap: 8px; padding: 3px 0; flex-wrap: wrap; }
+    .row strong { font: 17.6px "Lilita One", cursive; min-width: 64px; }
     .row span:not(.dot) { opacity: 0.85; }
     .row.dead { opacity: 0.35; text-decoration: line-through; }
-    .dot { width: 12px; height: 12px; border-radius: 50%; border: 2px solid #f5f1e6; }
-    .winner { font: 28px "Lilita One", cursive; color: #f2c14e; margin-bottom: 6px; }
+    .dot { width: 10px; height: 10px; border-radius: 50%; border: 2px solid #f5f1e6; }
+    .winner { font: 22.4px "Lilita One", cursive; color: #f2c14e; margin-bottom: 5px; }
   </style>
 </head>
 <body>
