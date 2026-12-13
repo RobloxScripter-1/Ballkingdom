@@ -1,6 +1,9 @@
 //! Ballkingdom simulation core, compiled to WebAssembly.
 //! Rendering and input stay in JavaScript. This crate owns population, gold,
 //! education/healthcare tiers, alliances, troop spawning, combat, and slashes.
+//!
+//! Unit positions are shared with JavaScript through WebAssembly memory (see
+//! `unit_data_ptr`), so no per-frame JSON is built for units.
 
 use serde::Deserialize;
 use serde_json::json;
@@ -9,6 +12,14 @@ use wasm_bindgen::prelude::*;
 const MAP_SIZE: f64 = 120.0;
 const SIGHT: f64 = 14.0;
 const MAX_UNITS: usize = 2600;
+
+// Spatial grid: cells are one sight range wide, so a 3x3 neighborhood covers
+// everything a unit can see or splash.
+const GRID_CELL: f64 = SIGHT;
+const GRID_N: usize = 10;
+
+// Floats per unit in the shared buffer: x, y, hp, maxHp, radius, kingdom index.
+const UNIT_STRIDE: usize = 6;
 
 const START_POPULATION: f64 = 1000.0;
 const START_PER_CAPITA: f64 = 1.1;
@@ -164,12 +175,19 @@ fn to_js<E: std::fmt::Display>(e: E) -> JsValue {
     JsValue::from_str(&e.to_string())
 }
 
+/// Grid column or row for a world coordinate.
+fn cell_coord(v: f64) -> usize {
+    ((v / GRID_CELL) as usize).min(GRID_N - 1)
+}
+
 #[wasm_bindgen]
 pub struct Game {
     kingdoms: Vec<Kingdom>,
     troops: Vec<TroopDef>,
     units: Vec<Unit>,
     slashes: Vec<Slash>,
+    grid: Vec<Vec<usize>>, // unit indices per cell
+    buf: Vec<f64>,         // shared with JavaScript: UNIT_STRIDE floats per unit
     over: bool,
     winner: Option<usize>,
     rng: Rng,
@@ -220,6 +238,8 @@ impl Game {
             troops,
             units: Vec::new(),
             slashes: Vec::new(),
+            grid: vec![Vec::new(); GRID_N * GRID_N],
+            buf: Vec::new(),
             over: false,
             winner: None,
             rng,
@@ -254,6 +274,7 @@ impl Game {
             }
         }
 
+        self.rebuild_grid();
         for ui in 0..self.units.len() {
             self.step_unit(ui, dt);
         }
@@ -276,6 +297,20 @@ impl Game {
             self.over = true;
             self.winner = alive.first().copied();
         }
+
+        self.sync_buffer();
+    }
+
+    /// Number of live units. JavaScript reads that many entries from `unit_data_ptr`.
+    pub fn unit_count(&self) -> usize {
+        self.units.len()
+    }
+
+    /// Address of the shared unit buffer in WebAssembly memory. It holds
+    /// UNIT_STRIDE floats per unit: x, y, hp, maxHp, radius, kingdom index.
+    /// Re-read this after every `step`, since the buffer can move.
+    pub fn unit_data_ptr(&self) -> usize {
+        self.buf.as_ptr() as usize
     }
 
     /// Admin: spawn `count` troops of troop index `troop` at kingdom index `kingdom`.
@@ -287,6 +322,7 @@ impl Game {
         for _ in 0..count {
             self.place_unit(kingdom, troop);
         }
+        self.sync_buffer();
         Ok(())
     }
 
@@ -307,8 +343,15 @@ impl Game {
         Ok(())
     }
 
-    /// Current state as JSON, for the renderer and HUD.
+    /// Kingdoms, slashes, and the winner as JSON, for the HUD and renderer.
+    /// Units are not included; read them through `unit_data_ptr`.
     pub fn snapshot(&self) -> String {
+        // One pass over the units, instead of one pass per kingdom.
+        let mut troop_counts = vec![0usize; self.kingdoms.len()];
+        for u in &self.units {
+            troop_counts[u.kid] += 1;
+        }
+
         let kingdoms: Vec<_> = self
             .kingdoms
             .iter()
@@ -328,22 +371,7 @@ impl Game {
                     "tier": k.tier.name(),
                     "alive": k.alive,
                     "allies": k.allies.iter().map(|&a| self.kingdoms[a].def.name.clone()).collect::<Vec<_>>(),
-                    "troops": self.units.iter().filter(|u| u.kid == i).count(),
-                })
-            })
-            .collect();
-
-        let units: Vec<_> = self
-            .units
-            .iter()
-            .map(|u| {
-                json!({
-                    "kingdom": u.kid,
-                    "x": u.x,
-                    "y": u.y,
-                    "radius": self.troops[u.troop].radius,
-                    "hp": u.hp,
-                    "maxHp": u.max_hp,
+                    "troops": troop_counts[i],
                 })
             })
             .collect();
@@ -369,7 +397,6 @@ impl Game {
             "over": self.over,
             "winner": self.winner,
             "kingdoms": kingdoms,
-            "units": units,
             "slashes": slashes,
         })
         .to_string()
@@ -478,6 +505,51 @@ impl Game {
         });
     }
 
+    /// Copies unit state into the shared buffer that JavaScript reads.
+    fn sync_buffer(&mut self) {
+        self.buf.clear();
+        for u in &self.units {
+            let t = &self.troops[u.troop];
+            self.buf.extend_from_slice(&[u.x, u.y, u.hp, u.max_hp, t.radius, u.kid as f64]);
+        }
+    }
+
+    /// Sorts live units into grid cells for fast neighbor lookups.
+    fn rebuild_grid(&mut self) {
+        for cell in &mut self.grid {
+            cell.clear();
+        }
+        for (i, u) in self.units.iter().enumerate() {
+            if u.hp > 0.0 {
+                let idx = cell_coord(u.y) * GRID_N + cell_coord(u.x);
+                self.grid[idx].push(i);
+            }
+        }
+    }
+
+    /// Nearest enemy unit within sight, using the 3x3 grid neighborhood.
+    fn nearest_enemy_unit(&self, kid: usize, ux: f64, uy: f64) -> Option<usize> {
+        let (cx, cy) = (cell_coord(ux), cell_coord(uy));
+        let mut best = None;
+        let mut best_d2 = SIGHT * SIGHT;
+        for gy in cy.saturating_sub(1)..=(cy + 1).min(GRID_N - 1) {
+            for gx in cx.saturating_sub(1)..=(cx + 1).min(GRID_N - 1) {
+                for &oi in &self.grid[gy * GRID_N + gx] {
+                    let o = &self.units[oi];
+                    if o.kid == kid || o.hp <= 0.0 || self.allied(kid, o.kid) {
+                        continue;
+                    }
+                    let d2 = (o.x - ux).powi(2) + (o.y - uy).powi(2);
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        best = Some(oi);
+                    }
+                }
+            }
+        }
+        best
+    }
+
     /// Applies damage to a unit, unless its troop type parries the hit.
     fn damage_unit(&mut self, ti: usize, amount: f64) {
         let parry = self.troops[self.units[ti].troop].parry;
@@ -505,12 +577,24 @@ impl Game {
 
     fn splash_damage(&mut self, kid: usize, ti: usize, radius: f64, amount: f64) {
         let (ax, ay) = (self.units[ti].x, self.units[ti].y);
-        let hits: Vec<usize> = (0..self.units.len())
-            .filter(|&oi| {
-                let o = &self.units[oi];
-                oi != ti && o.kid != kid && !self.allied(kid, o.kid) && (o.x - ax).hypot(o.y - ay) <= radius
-            })
-            .collect();
+        let (cx, cy) = (cell_coord(ax), cell_coord(ay));
+        let mut hits = Vec::new();
+        for gy in cy.saturating_sub(1)..=(cy + 1).min(GRID_N - 1) {
+            for gx in cx.saturating_sub(1)..=(cx + 1).min(GRID_N - 1) {
+                for &oi in &self.grid[gy * GRID_N + gx] {
+                    if oi == ti {
+                        continue;
+                    }
+                    let o = &self.units[oi];
+                    if o.hp <= 0.0 || o.kid == kid || self.allied(kid, o.kid) {
+                        continue;
+                    }
+                    if (o.x - ax).hypot(o.y - ay) <= radius {
+                        hits.push(oi);
+                    }
+                }
+            }
+        }
         for oi in hits {
             self.damage_unit(oi, amount);
         }
@@ -601,18 +685,7 @@ impl Game {
         };
 
         // Prefer the nearest enemy unit in sight; otherwise march on the nearest enemy capital.
-        let mut target: Option<usize> = None;
-        let mut best = SIGHT * SIGHT;
-        for (oi, o) in self.units.iter().enumerate() {
-            if o.kid == kid || o.hp <= 0.0 || self.allied(kid, o.kid) {
-                continue;
-            }
-            let d2 = (o.x - ux).powi(2) + (o.y - uy).powi(2);
-            if d2 < best {
-                best = d2;
-                target = Some(oi);
-            }
-        }
+        let target = self.nearest_enemy_unit(kid, ux, uy);
 
         let (tx, ty, reach, cap) = match target {
             Some(ti) => {
