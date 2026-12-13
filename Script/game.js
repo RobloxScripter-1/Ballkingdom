@@ -2,18 +2,20 @@ import init, { Game } from '../pkg/ballkingdom_core.js';
 import { createAdmin } from './admin.js';
 
 // Rendering and input. The simulation (population, gold, tiers, alliances,
-// spawning, combat) runs in Rust, compiled to WebAssembly. The admin console
-// lives in admin.js.
+// spawning, combat) runs in Rust, compiled to WebAssembly. Unit positions are
+// read straight from WebAssembly memory. The admin console lives in admin.js.
 const MAP_SIZE = 120;      // square (cube-shaped) map, in tiles
 const TILE = 16;           // world pixels per tile
 const MIN_ZOOM = 0.02;     // zoom out far enough to see the whole map on small screens
 const MAX_ZOOM = 4;
+const UNIT_STRIDE = 6;     // must match UNIT_STRIDE in rust/src/lib.rs
 
 const canvas = document.getElementById('game');
 const ctx = canvas.getContext('2d');
 const hud = document.getElementById('hud');
 
 const cam = { x: (MAP_SIZE * TILE) / 2, y: (MAP_SIZE * TILE) / 2, zoom: 1 };
+let wasm = null;
 let sim = null;
 let state = null;
 let kingdomDefs = [];
@@ -29,13 +31,6 @@ function fmt(n) {
   if (!Number.isFinite(n)) return String(n);
   if (Math.abs(n) >= 1e6) return n.toExponential(2).replace('+', '');
   return Math.floor(n).toLocaleString();
-}
-
-function toScreen(x, y) {
-  return [
-    (x * TILE - cam.x) * cam.zoom + canvas.width / 2,
-    (y * TILE - cam.y) * cam.zoom + canvas.height / 2,
-  ];
 }
 
 async function fetchJson(path) {
@@ -71,7 +66,7 @@ createAdmin({
 
 async function boot() {
   try {
-    await init();
+    wasm = await init();
     [troopDefs, kingdomDefs] = await Promise.all([loadFolder('Troops'), loadFolder('Kingdoms')]);
     newGame();
     resize();
@@ -88,24 +83,26 @@ async function boot() {
   }
 }
 
-function draw() {
+function draw(units) {
   const W = canvas.width, H = canvas.height;
   ctx.fillStyle = '#0b0f1e';
   ctx.fillRect(0, 0, W, H);
 
-  const [x0, y0] = toScreen(0, 0);
-  const [x1, y1] = toScreen(MAP_SIZE, MAP_SIZE);
+  const ox = canvas.width / 2 - cam.x * cam.zoom;
+  const oy = canvas.height / 2 - cam.y * cam.zoom;
+  const s = TILE * cam.zoom;
+  const x0 = ox, y0 = oy, x1 = ox + MAP_SIZE * s, y1 = oy + MAP_SIZE * s;
 
   ctx.fillStyle = '#1d2440';
   ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
 
-  if (TILE * cam.zoom >= 6) {
+  if (s >= 6) {
     ctx.strokeStyle = '#2c3558';
     ctx.lineWidth = 1;
     ctx.beginPath();
     for (let i = 0; i <= MAP_SIZE; i++) {
-      const sx = toScreen(i, 0)[0];
-      const sy = toScreen(0, i)[1];
+      const sx = ox + i * s;
+      const sy = oy + i * s;
       ctx.moveTo(sx, y0); ctx.lineTo(sx, y1);
       ctx.moveTo(x0, sy); ctx.lineTo(x1, sy);
     }
@@ -118,8 +115,9 @@ function draw() {
 
   // Capitals
   for (const k of state.kingdoms) {
-    const size = 4 * TILE * cam.zoom;
-    const [cx, cy] = toScreen(k.capital.x - 2, k.capital.y - 2);
+    const size = 4 * s;
+    const cx = ox + (k.capital.x - 2) * s;
+    const cy = oy + (k.capital.y - 2) * s;
     ctx.globalAlpha = k.alive ? 1 : 0.3;
     ctx.fillStyle = k.color;
     ctx.fillRect(cx, cy, size, size);
@@ -130,31 +128,48 @@ function draw() {
     ctx.globalAlpha = 1;
   }
 
-  // Troops
-  for (const u of state.units) {
-    const color = state.kingdoms[u.kingdom].color;
-    const [sx, sy] = toScreen(u.x, u.y);
-    const r = Math.max(2, u.radius * TILE * cam.zoom);
+  // Troops: one path per kingdom, so each color is filled and stroked once.
+  const n = units.length / UNIT_STRIDE;
+  for (let k = 0; k < state.kingdoms.length; k++) {
     ctx.beginPath();
-    ctx.arc(sx, sy, r, 0, Math.PI * 2);
-    ctx.fillStyle = color;
+    for (let i = 0; i < n; i++) {
+      const o = i * UNIT_STRIDE;
+      if (units[o + 5] !== k) continue;
+      const sx = ox + units[o] * s;
+      const sy = oy + units[o + 1] * s;
+      const r = Math.max(2, units[o + 4] * s);
+      ctx.moveTo(sx + r, sy);
+      ctx.arc(sx, sy, r, 0, Math.PI * 2);
+    }
+    ctx.fillStyle = state.kingdoms[k].color;
     ctx.fill();
-    ctx.lineWidth = 1.5;
     ctx.strokeStyle = '#f5f1e6';
+    ctx.lineWidth = 1.5;
     ctx.stroke();
-    if (u.hp < u.maxHp && r > 3) drawBar(sx - r, sy - r - 5, r * 2, 3, u.hp / u.maxHp, '#38b000');
+  }
+
+  // Health bars for damaged troops
+  for (let i = 0; i < n; i++) {
+    const o = i * UNIT_STRIDE;
+    const hp = units[o + 2], maxHp = units[o + 3];
+    if (hp >= maxHp) continue;
+    const r = Math.max(2, units[o + 4] * s);
+    if (r <= 3) continue;
+    const sx = ox + units[o] * s;
+    const sy = oy + units[o + 1] * s;
+    drawBar(sx - r, sy - r - 5, r * 2, 3, hp / maxHp, '#38b000');
   }
 
   // Slashes: a kingdom-colored beam with a white core, fading out
-  for (const s of state.slashes) {
-    const [ax, ay] = toScreen(s.x1, s.y1);
-    const [bx, by] = toScreen(s.x2, s.y2);
-    const fade = clamp(s.life / s.maxLife, 0, 1);
-    const width = Math.max(6, s.width * TILE * cam.zoom);
+  for (const sl of state.slashes) {
+    const ax = ox + sl.x1 * s, ay = oy + sl.y1 * s;
+    const bx = ox + sl.x2 * s, by = oy + sl.y2 * s;
+    const fade = clamp(sl.life / sl.maxLife, 0, 1);
+    const width = Math.max(6, sl.width * s);
     ctx.lineCap = 'butt';
 
     ctx.globalAlpha = fade * 0.55;
-    ctx.strokeStyle = state.kingdoms[s.kingdom].color;
+    ctx.strokeStyle = state.kingdoms[sl.kingdom].color;
     ctx.lineWidth = width;
     ctx.beginPath();
     ctx.moveTo(ax, ay);
@@ -212,7 +227,13 @@ function loop(ts) {
   last = ts;
   sim.step(dt);
   state = JSON.parse(sim.snapshot());
-  draw();
+
+  // Read unit positions straight from WebAssembly memory. The view is rebuilt
+  // each frame because the buffer can move or memory can grow.
+  const count = sim.unit_count();
+  const units = new Float64Array(wasm.memory.buffer, sim.unit_data_ptr(), count * UNIT_STRIDE);
+
+  draw(units);
   updateHud();
   requestAnimationFrame(loop);
 }
