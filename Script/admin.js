@@ -13,12 +13,15 @@ const PANEL_CSS = `
   z-index: 10; display: none;
 }
 #admin-panel.open { display: block; }
+#admin-panel.minimized > :not(.ap-head) { display: none; }
 #admin-panel .ap-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; }
 #admin-panel .ap-head strong { font: 18px "Lilita One", cursive; color: #f2c14e; }
+#admin-panel .ap-head .ap-buttons { display: flex; gap: 4px; }
 #admin-panel button {
   background: #f2c14e; color: #0b0f1e; border: 0; border-radius: 6px;
   padding: 4px 10px; font-weight: 800; cursor: pointer;
 }
+#admin-panel .ap-head button[data-act="minimize"] { padding: 2px 8px; font-size: 14px; }
 #admin-panel fieldset { border: 1px solid #2c3558; border-radius: 8px; margin: 6px 0; padding: 6px; }
 #admin-panel legend { padding: 0 4px; }
 #admin-panel label { display: block; margin: 4px 0; }
@@ -31,7 +34,13 @@ const PANEL_CSS = `
 `;
 
 const PANEL_HTML = `
-  <div class="ap-head"><strong>ADMIN</strong><button data-act="close">Close</button></div>
+  <div class="ap-head">
+    <strong>ADMIN</strong>
+    <span class="ap-buttons">
+      <button data-act="minimize" title="Minimize">−</button>
+      <button data-act="close">Close</button>
+    </span>
+  </div>
   <label>Kingdom <select data-k></select></label>
   <fieldset>
     <legend>Spawn troops</legend>
@@ -127,7 +136,15 @@ export function createAdmin(host) {
     };
 
     el.addEventListener('click', e => {
-      switch (e.target.dataset.act) {
+      const button = e.target.closest('button');
+      if (!button) return;
+      switch (button.dataset.act) {
+        case 'minimize': {
+          const minimized = el.classList.toggle('minimized');
+          button.textContent = minimized ? '+' : '−';
+          button.title = minimized ? 'Expand' : 'Minimize';
+          break;
+        }
         case 'close':
           hidePanel();
           break;
