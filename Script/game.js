@@ -12,7 +12,9 @@ const UNIT_STRIDE = 6;     // must match UNIT_STRIDE in rust/src/lib.rs
 
 const canvas = document.getElementById('game');
 const ctx = canvas.getContext('2d');
-const hud = document.getElementById('hud');
+const hud = document.getElementById('hud-body');
+const hudPanel = document.getElementById('hud');
+const hudToggle = document.getElementById('hud-toggle');
 
 const cam = { x: (MAP_SIZE * TILE) / 2, y: (MAP_SIZE * TILE) / 2, zoom: 1 };
 let wasm = null;
@@ -62,6 +64,13 @@ createAdmin({
   troops: () => troopDefs,
   restart: () => newGame(),
   refresh: () => { state = JSON.parse(sim.snapshot()); },
+});
+
+// Leaderboard minimize button. Rebuilding the rows doesn't touch the button.
+hudToggle.addEventListener('click', () => {
+  const collapsed = hudPanel.classList.toggle('collapsed');
+  hudToggle.textContent = collapsed ? '+' : '−';
+  hudToggle.title = collapsed ? 'Show leaderboard' : 'Hide leaderboard';
 });
 
 async function boot() {
